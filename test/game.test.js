@@ -1,0 +1,52 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { io } from 'socket.io-client';
+import { LINES, lines, board, start, act } from '../src/game.js';
+import { createApp } from '../src/server.js';
+
+test('boards and all 12 lines', () => {
+  assert.equal(new Set(board()).size, 25);
+  assert.equal(LINES.length, 12);
+  const b = Array.from({length:25}, (_, i) => i+1);
+  for (const l of LINES) assert.equal(lines(b, l.map(i => b[i])).length, 1);
+  assert.equal(lines(b, b).length, 12);
+});
+test('one mark completing several lines wins', () => {
+  const g = { players:[{},{}] }; start(g); g.turn = 0;
+  const p = g.players[1];
+  p.marked = [...new Set([0,1,2,3,4].flatMap(k => [LINES[k]]).flat())].map(i => p.board[i]).filter(n => n !== p.board[12]);
+  g.called = [...p.marked];
+  g.players[0].marked = [];
+  const n = p.board[12];
+  act(g, 0, 'call', n); act(g, 1, 'mark', n);
+  assert.equal(g.winner, 1);
+  assert.throws(() => act(g, 1, 'call', 1));
+});
+test('two clients: turns, privacy, undo, reconnect', async () => {
+  const { http, io: srv } = createApp({ dbPath: ':memory:' });
+  await new Promise(r => http.listen(0, r));
+  const url = `http://localhost:${http.address().port}`;
+  const client = () => { const c = io(url, { forceNew:true }); c.on('state', v => c.v = v); return c; };
+  const req = (c, e, d = {}) => c.emitWithAck(e, d);
+  const tick = () => new Promise(r => setTimeout(r, 80));
+  const a = client(), b = client();
+  const { code } = await req(a, 'create', { name:'A' });
+  const joined = await req(b, 'join', { name:'B', code }); await tick();
+  assert.equal(a.v.opponent.board, undefined);
+  assert.notDeepEqual(a.v.me.board, b.v.me.board);
+  const [x, y] = a.v.turn === 0 ? [a, b] : [b, a];
+  assert.ok((await req(y, 'call', { n:1 })).error);
+  await req(x, 'call', { n:15 }); await tick();
+  assert.deepEqual(y.v.me.marked, []);
+  assert.ok((await req(y, 'mark', { n:14 })).error);
+  await req(x, 'undo'); await tick();
+  assert.equal(y.v.pending, null);
+  await req(x, 'call', { n:15 }); await req(y, 'mark', { n:15 }); await tick();
+  assert.equal(x.v.turn, y.v.you);
+  assert.ok((await req(x, 'undo')).error);
+  assert.ok((await req(y, 'call', { n:15 })).error);
+  b.close(); await tick();
+  const c = client(); await req(c, 'resume', { code, token: joined.token }); await tick();
+  assert.deepEqual(c.v.me.marked, [15]);
+  a.close(); c.close(); srv.close();
+});
